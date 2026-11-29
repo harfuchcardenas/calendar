@@ -16,7 +16,7 @@ my $sel  = timegm(0, 0, 12, $today, $cur_mon, $cur_year);    # selected day (noo
 # Notes live in ~/calendar-notes/YYYY/MM/DD/001.txt, 002.txt, ...
 # (override the location with the CALENDAR_NOTES_DIR environment variable)
 my $NOTES_DIR = $ENV{CALENDAR_NOTES_DIR} // "$ENV{HOME}/calendar-notes";
-print "\n $NOTES_DIR\n";
+
 # ---------- Date helpers ----------
 sub days_in_month {
     my ($m, $y) = @_;
@@ -86,6 +86,20 @@ sub save_note {
     return $file;
 }
 
+# Deletes one note file, then removes the day/month/year folders if they became empty
+sub delete_note_file {
+    my ($file) = @_;
+    unlink($file) or return 0;
+
+    my $dir = $file;
+    $dir =~ s{/[^/]+$}{};                                    # day folder
+    for (1 .. 3) {                                           # day, month, year
+        last unless rmdir $dir;                              # rmdir fails if not empty
+        $dir =~ s{/[^/]+$}{};
+    }
+    return 1;
+}
+
 # ---------- Drawing ----------
 sub print_notes {
     my @notes = read_notes(@_);
@@ -110,8 +124,7 @@ sub draw_month {
 
     print "\e[H\e[2J";                                        # clear screen
     printf "%s%s\n", " " x int((28 - length $title) / 2), $title;
-    print "prev. month<- ->following month\n";
-    print " Su  Mo  Tu  We  Th  Fr  Sa\n";
+    print "prev. month <- -> next month\n Su  Mo  Tu  We  Th  Fr  Sa\n";
     print "    " x $wday;
 
     for my $d (1 .. $days) {
@@ -131,7 +144,7 @@ sub draw_month {
 
     my $sel_text = strftime("%A %d.%b.%Y", 0, 0, 12, $sd, $m, $y - 1900);
     print_notes($y, $m, $sd);
-    print "\nw: next day   q: previous day\nt: new note   g: today   \nd: day view   x: quit\n";
+    print "\nw: next day   q: previous day\nt: new note    r: delete note\ng: today d: day-view  x: quit\n";
 }
 
 sub draw_day {
@@ -142,7 +155,7 @@ sub draw_day {
     print "\e[H\e[2J";
     print "$text\n";
     print_notes($y, $m, $d);
-    print "\nw/-> next day   q/<- previous day   t: new note   g: today   m: month view   x: quit\n";
+    print "\nw: next day         q: previous day\nt: new note r: delete note g: today\nm: month view               x: quit\n";
 }
 
 sub redraw {
@@ -169,27 +182,69 @@ sub read_byte {
     return $n ? $c : undef;
 }
 
+# Show a prompt and read one line with echo and line editing; returns trimmed text (or undef)
+sub ask_line {
+    my ($prompt) = @_;
+    normal_mode();
+    print $prompt;
+    my $n = sysread(STDIN, my $line, 4096);
+    raw_mode();
+    return undef unless $n;
+    $line =~ s/^\s+|\s+$//g;
+    return $line;
+}
+
+# Show a message and wait for any key
+sub pause_msg {
+    my ($msg) = @_;
+    print "\n$msg Press any key.\n";
+    read_byte();
+}
+
 # Ask for a line of text and save it as a note for the selected day
 sub add_note {
     my ($d, $m, $y) = (gmtime $sel)[3, 4, 5];
     $y += 1900;
     my $label = strftime("%A %d.%b.%Y", 0, 0, 12, $d, $m, $y - 1900);
 
-    normal_mode();                                            # echo + line editing while typing
     print "\n\nNew note for $label\n";
-    print "Type your text and press Enter to save (empty line cancels):\n> ";
-    my $n = sysread(STDIN, my $line, 4096);
-    raw_mode();
-
-    return unless $n;
-    $line =~ s/^\s+|\s+$//g;
-    return if $line eq '';
+    my $line = ask_line("Type your text and press Enter to save (empty line cancels):\n> ");
+    return unless defined $line && $line ne '';
 
     my $file = save_note($y, $m, $d, $line);
-    unless (defined $file) {
-        print "\nCould not save the note in $NOTES_DIR (check permissions). Press any key.\n";
-        read_byte();
+    pause_msg("Could not save the note in $NOTES_DIR (check permissions).")
+        unless defined $file;
+}
+
+# Delete one note of the selected day: ask for its number, then ask for confirmation
+sub delete_note {
+    my ($d, $m, $y) = (gmtime $sel)[3, 4, 5];
+    $y += 1900;
+
+    my @files = note_files($y, $m, $d);
+    my @notes = read_notes($y, $m, $d);
+    unless (@files) {
+        pause_msg("There are no notes to delete on this day.");
+        return;
     }
+
+    my $count = scalar @files;
+    my $num = ask_line("\n\nNumber of the note to delete (1-$count, empty line cancels): ");
+    return unless defined $num && $num ne '';
+
+    unless ($num =~ /^\d+$/ && $num >= 1 && $num <= $count) {
+        pause_msg("'$num' is not a valid note number.");
+        return;
+    }
+
+    my $answer = ask_line("Delete note $num: \"$notes[$num - 1]\" ? Type y and press Enter to confirm: ");
+    unless (defined $answer && $answer =~ /^y(es)?$/i) {
+        pause_msg("Deletion cancelled.");
+        return;
+    }
+
+    pause_msg("Could not delete the note (check permissions).")
+        unless delete_note_file($files[$num - 1]);
 }
 
 # ---------- Main loop ----------
@@ -222,6 +277,10 @@ while (defined(my $key = read_byte())) {
     }
     elsif ($key eq 't' || $key eq 'T') {
         add_note();
+        redraw();
+    }
+    elsif ($key eq 'r' || $key eq 'R') {
+        delete_note();
         redraw();
     }
     elsif ($key eq 'g' || $key eq 'G') {
