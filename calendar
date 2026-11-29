@@ -6,10 +6,9 @@ use Time::Local qw(timegm);
 
 my ($today, $cur_mon, $cur_year) = (localtime)[3, 4, 5];
 $cur_year += 1900;
-my ($mon, $year) = ($cur_mon, $cur_year);
 
-my $view = 'month';                                  # 'month' or 'day'
-my $sel  = timegm(0, 0, 12, $today, $cur_mon, $cur_year);   # selected day (noon UTC)
+my $view = 'month';                                          # 'month' or 'day'
+my $sel  = timegm(0, 0, 12, $today, $cur_mon, $cur_year);    # selected day (noon UTC), starts on today
 
 sub days_in_month {
     my ($m, $y) = @_;
@@ -18,24 +17,47 @@ sub days_in_month {
     return $dim[$m];
 }
 
+# Move the selection by whole months, keeping the day number when possible
+sub shift_month {
+    my ($dir) = @_;
+    my ($d, $m, $y) = (gmtime $sel)[3, 4, 5];
+    $y += 1900;
+    $m += $dir;
+    if    ($m > 11) { $m = 0;  $y++; }
+    elsif ($m < 0)  { $m = 11; $y--; }
+    my $max = days_in_month($m, $y);
+    $d = $max if $d > $max;
+    $sel = timegm(0, 0, 12, $d, $m, $y);
+}
+
 sub draw_month {
-    my ($m, $y) = @_;
+    my ($sd, $m, $y) = (gmtime $sel)[3, 4, 5];
+    $y += 1900;
     my $days  = days_in_month($m, $y);
-    my $wday  = (gmtime timegm(0, 0, 12, 1, $m, $y))[6];   # 0 = Sunday
+    my $wday  = (gmtime timegm(0, 0, 12, 1, $m, $y))[6];     # 0 = Sunday
     my $title = strftime("%B %Y", 0, 0, 0, 1, $m, $y - 1900);
 
-    print "\e[H\e[2J";                                      # clear screen
-    printf "%s%s\n", " " x int((20 - length $title) / 2), $title;
-    print "Su Mo Tu We Th Fr Sa\n";
-    print "   " x $wday;
+    print "\e[H\e[2J";                                        # clear screen
+    printf "%s%s\n", " " x int((28 - length $title) / 2), $title;
+    print "\n          <- ->          \n";
+    print " Su  Mo  Tu  We  Th  Fr  Sa\n";
+    print "    " x $wday;
 
     for my $d (1 .. $days) {
         my $is_today = ($d == $today && $m == $cur_mon && $y == $cur_year);
-        print $is_today ? sprintf("\e[7m%2d\e[0m", $d) : sprintf("%2d", $d);
-        print +(($wday + $d) % 7 == 0) ? "\n" : " ";
+        my $is_sel   = ($d == $sd);
+
+        my $cell = $is_today ? sprintf("[%2d]", $d)           # today: boxed with brackets
+                             : sprintf(" %2d ", $d);
+        $cell = "\e[7m$cell\e[0m" if $is_sel;                 # selected day: reverse video
+
+        print $cell;
+        print "\n" if ($wday + $d) % 7 == 0;
     }
     print "\n" if ($wday + $days) % 7 != 0;
-    print "\n<- previous   next ->\nt: today   d: day view\nq: quit\n";
+
+    my $sel_text = strftime("%A %d.%b.%Y", 0, 0, 12, $sd, $m, $y - 1900);
+    print " d:day-vew m:month-view  \nw: next day   q: previous\n t: today           x: quit\n";
 }
 
 sub draw_day {
@@ -44,11 +66,11 @@ sub draw_day {
 
     print "\e[H\e[2J";
     print "$text\n";
-    print "\n<- previous day   next day ->\nt: today   m: month view   q: quit\n";
+    print "\nw/-> next day   q/<- previous day   t: today   m: month view   x: quit\n";
 }
 
 sub redraw {
-    if ($view eq 'day') { draw_day() } else { draw_month($mon, $year) }
+    if ($view eq 'day') { draw_day() } else { draw_month() }
 }
 
 # Put the terminal in raw-ish mode (no echo, no line buffering)
@@ -81,34 +103,36 @@ while (defined(my $key = read_byte())) {
         next unless $dir;
 
         if ($view eq 'month') {
-            $mon += $dir;
-            if    ($mon > 11) { $mon = 0;  $year++; }
-            elsif ($mon < 0)  { $mon = 11; $year--; }
+            shift_month($dir);            # arrows change the month
         } else {
-            $sel += $dir * 86400;         # step one day (noon UTC avoids DST issues)
+            $sel += $dir * 86400;         # arrows change the day
         }
         redraw();
     }
+    elsif ($key eq 'w' || $key eq 'W') {
+        $sel += 86400;                    # next day (noon UTC avoids DST issues)
+        redraw();
+    }
+    elsif ($key eq 'q' || $key eq 'Q') {
+        $sel -= 86400;                    # previous day
+        redraw();
+    }
     elsif ($key eq 't' || $key eq 'T') {
-        # Jump to the current date, staying in the current view
         $sel = timegm(0, 0, 12, $today, $cur_mon, $cur_year);
-        ($mon, $year) = ($cur_mon, $cur_year);
         redraw();
     }
     elsif ($key eq 'd' || $key eq 'D') {
         $view = 'day';
-        $sel  = timegm(0, 0, 12, $today, $cur_mon, $cur_year);   # jump to today
         redraw();
     }
     elsif ($key eq 'm' || $key eq 'M') {
         $view = 'month';
-        ($mon, $year) = (gmtime $sel)[4, 5];     # show the month of the selected day
-        $year += 1900;
         redraw();
     }
-    elsif ($key eq 'q' || $key eq 'Q') {
+    elsif ($key eq 'x' || $key eq 'X') {
         last;
     }
 }
 
 print "\n";
+
