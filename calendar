@@ -1,114 +1,145 @@
 #!/usr/bin/perl
 use strict;
 use warnings;
+use Gtk3 -init;
+use Glib qw(TRUE FALSE);
 use POSIX qw(strftime);
-use Time::Local qw(timegm);
 
-my ($today, $cur_mon, $cur_year) = (localtime)[3, 4, 5];
-$cur_year += 1900;
-my ($mon, $year) = ($cur_mon, $cur_year);
+my @months = qw(January February March April May June July
+                August September October November December);
 
-my $view = 'month';                                  # 'month' or 'day'
-my $sel  = timegm(0, 0, 12, $today, $cur_mon, $cur_year);   # selected day (noon UTC)
+my ($t_day, $t_mon, $t_year) = (localtime)[3, 4, 5];
+$t_year += 1900;
 
-sub days_in_month {
+my $updating = 0;    # guard: ignore signals while we set widgets ourselves
+
+# ---------- Window ----------
+my $win = Gtk3::Window->new('toplevel');
+$win->set_title('Calendar');
+$win->set_default_size(360, 340);
+$win->set_border_width(10);
+$win->signal_connect(destroy => sub { Gtk3->main_quit });
+
+my $vbox = Gtk3::Box->new('vertical', 8);
+$win->add($vbox);
+
+# ---------- Header: [<] [Month] [Time] [Year] [>] ----------
+my $header = Gtk3::Box->new('horizontal', 6);
+$vbox->pack_start($header, FALSE, FALSE, 0);
+
+my $prev_btn = Gtk3::Button->new_with_label('<');
+my $next_btn = Gtk3::Button->new_with_label('>');
+
+my $month_box = Gtk3::ComboBoxText->new;
+$month_box->append_text($_) for @months;
+$month_box->set_active($t_mon);
+
+my $time_btn = Gtk3::ToggleButton->new_with_label('Time');
+
+my $year_spin = Gtk3::SpinButton->new_with_range(1900, 2200, 1);
+$year_spin->set_value($t_year);
+
+$header->pack_start($prev_btn,   FALSE, FALSE, 0);
+$header->pack_start($month_box,  TRUE,  TRUE,  0);
+$header->pack_start($time_btn,   FALSE, FALSE, 0);   # between month and year
+$header->pack_start($year_spin,  FALSE, FALSE, 0);
+$header->pack_start($next_btn,   FALSE, FALSE, 0);
+
+# ---------- Stack: calendar page and time page ----------
+my $stack = Gtk3::Stack->new;
+$stack->set_transition_type('crossfade');
+$vbox->pack_start($stack, TRUE, TRUE, 0);
+
+my $cal = Gtk3::Calendar->new;
+$cal->set_property('show-heading' => 0);     # we use our own header
+$cal->select_month($t_mon, $t_year);
+$cal->select_day($t_day);
+$stack->add_named($cal, 'calendar');
+
+my $time_page = Gtk3::Box->new('vertical', 6);
+$time_page->set_valign('center');
+my $clock_label = Gtk3::Label->new('');
+my $date_label  = Gtk3::Label->new('');
+$time_page->pack_start($clock_label, FALSE, FALSE, 0);
+$time_page->pack_start($date_label,  FALSE, FALSE, 0);
+$stack->add_named($time_page, 'time');
+
+# ---------- Footer ----------
+my $today_btn = Gtk3::Button->new_with_label('Today');
+$vbox->pack_start($today_btn, FALSE, FALSE, 0);
+
+# ---------- Logic ----------
+sub show_calendar {
+    $time_btn->set_active(FALSE);            # triggers 'toggled' -> calendar page
+}
+
+sub goto_month {
     my ($m, $y) = @_;
-    my @dim = (31,28,31,30,31,30,31,31,30,31,30,31);
-    $dim[1] = 29 if ($y % 4 == 0 && $y % 100 != 0) || $y % 400 == 0;
-    return $dim[$m];
+    $updating = 1;
+    $month_box->set_active($m);
+    $year_spin->set_value($y);
+    $cal->select_month($m, $y);
+    $updating = 0;
 }
 
-sub draw_month {
-    my ($m, $y) = @_;
-    my $days  = days_in_month($m, $y);
-    my $wday  = (gmtime timegm(0, 0, 12, 1, $m, $y))[6];   # 0 = Sunday
-    my $title = strftime("%B %Y", 0, 0, 0, 1, $m, $y - 1900);
-
-    print "\e[H\e[2J";                                      # clear screen
-    printf "%s%s\n", " " x int((20 - length $title) / 2), $title;
-    print "Su Mo Tu We Th Fr Sa\n";
-    print "   " x $wday;
-
-    for my $d (1 .. $days) {
-        my $is_today = ($d == $today && $m == $cur_mon && $y == $cur_year);
-        print $is_today ? sprintf("\e[7m%2d\e[0m", $d) : sprintf("%2d", $d);
-        print +(($wday + $d) % 7 == 0) ? "\n" : " ";
-    }
-    print "\n" if ($wday + $days) % 7 != 0;
-    print "\n<- previous   next ->\nt: today   d: day view\nq: quit\n";
+sub current_month_year {
+    return ($month_box->get_active, $year_spin->get_value_as_int);
 }
 
-sub draw_day {
-    my ($d, $m, $y) = (gmtime $sel)[3, 4, 5];
-    my $text = strftime("%A %d.%b.%Y", 0, 0, 12, $d, $m, $y);   # Wednesday 25.Nov.2026
-
-    print "\e[H\e[2J";
-    print "$text\n";
-    print "\n<- previous day   next day ->\nt: today   m: month view   q: quit\n";
+sub update_clock {
+    my @t = localtime;
+    $clock_label->set_markup(
+        "<span size='48000' weight='bold'>" . strftime('%H:%M:%S', @t) . "</span>");
+    $date_label->set_markup(
+        "<span size='14000'>" . strftime('%A %d.%b.%Y', @t) . "</span>");
+    return TRUE;                              # keep the timer running
 }
 
-sub redraw {
-    if ($view eq 'day') { draw_day() } else { draw_month($mon, $year) }
-}
-
-# Put the terminal in raw-ish mode (no echo, no line buffering)
-system("stty -echo -icanon min 1 time 0");
-END { system("stty echo icanon") if -t STDIN; }
-$SIG{INT} = $SIG{TERM} = sub { exit 0 };
-
-# Read one byte, optionally waiting at most $timeout seconds
-sub read_byte {
-    my ($timeout) = @_;
-    if (defined $timeout) {
-        my $rin = '';
-        vec($rin, fileno(STDIN), 1) = 1;
-        return undef unless select($rin, undef, undef, $timeout);
+$time_btn->signal_connect(toggled => sub {
+    if ($time_btn->get_active) {
+        update_clock();
+        $stack->set_visible_child_name('time');
+    } else {
+        $stack->set_visible_child_name('calendar');
     }
-    my $n = sysread(STDIN, my $c, 1);
-    return $n ? $c : undef;
-}
+});
 
-redraw();
+$month_box->signal_connect(changed => sub {
+    return if $updating;
+    show_calendar();
+    my ($m, $y) = current_month_year();
+    $cal->select_month($m, $y);
+});
 
-while (defined(my $key = read_byte())) {
-    if ($key eq "\e") {
-        my $b1 = read_byte(0.05);
-        last unless defined $b1;          # lone Esc quits
-        my $b2 = read_byte(0.05);
-        next unless defined $b2 && $b1 eq '[';
+$year_spin->signal_connect('value-changed' => sub {
+    return if $updating;
+    show_calendar();
+    my ($m, $y) = current_month_year();
+    $cal->select_month($m, $y);
+});
 
-        my $dir = $b2 eq 'C' ? 1 : $b2 eq 'D' ? -1 : 0;   # right = +1, left = -1
-        next unless $dir;
+$prev_btn->signal_connect(clicked => sub {
+    show_calendar();
+    my ($m, $y) = current_month_year();
+    if (--$m < 0) { $m = 11; $y--; }          # January -> December of previous year
+    goto_month($m, $y);
+});
 
-        if ($view eq 'month') {
-            $mon += $dir;
-            if    ($mon > 11) { $mon = 0;  $year++; }
-            elsif ($mon < 0)  { $mon = 11; $year--; }
-        } else {
-            $sel += $dir * 86400;         # step one day (noon UTC avoids DST issues)
-        }
-        redraw();
-    }
-    elsif ($key eq 't' || $key eq 'T') {
-        # Jump to the current date, staying in the current view
-        $sel = timegm(0, 0, 12, $today, $cur_mon, $cur_year);
-        ($mon, $year) = ($cur_mon, $cur_year);
-        redraw();
-    }
-    elsif ($key eq 'd' || $key eq 'D') {
-        $view = 'day';
-        $sel  = timegm(0, 0, 12, $today, $cur_mon, $cur_year);   # jump to today
-        redraw();
-    }
-    elsif ($key eq 'm' || $key eq 'M') {
-        $view = 'month';
-        ($mon, $year) = (gmtime $sel)[4, 5];     # show the month of the selected day
-        $year += 1900;
-        redraw();
-    }
-    elsif ($key eq 'q' || $key eq 'Q') {
-        last;
-    }
-}
+$next_btn->signal_connect(clicked => sub {
+    show_calendar();
+    my ($m, $y) = current_month_year();
+    if (++$m > 11) { $m = 0; $y++; }          # December -> January of next year
+    goto_month($m, $y);
+});
 
-print "\n";
+$today_btn->signal_connect(clicked => sub {
+    show_calendar();
+    goto_month($t_mon, $t_year);
+    $cal->select_day($t_day);
+});
+
+# Refresh the clock every second
+Glib::Timeout->add(1000, \&update_clock);
+
+$win->show_all;
+Gtk3->main;

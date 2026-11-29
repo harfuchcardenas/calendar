@@ -1,0 +1,140 @@
+#!/usr/bin/perl
+# Create an appointment on a Namecheap Private Email calendar via CalDAV.
+#
+# Credentials come from environment variables (never hard-code them):
+#   export CALDAV_USER='you@kernergetiks.com'
+#   export CALDAV_PASS='your-application-password'
+#
+# 1) List your calendars and find the URL to use:
+#      ./calendar-event.pl --discover
+# 2) Create an appointment:
+#      ./calendar-event.pl --calendar 'https://dav.privateemail.com/...' \
+#          --title 'Team meeting' --start '2026-12-01 14:00' --end '2026-12-01 15:00' \
+#          --location 'Augsburg' --desc 'Agenda: roadmap'
+use strict;
+use warnings;
+use Getopt::Long;
+use LWP::UserAgent;
+use HTTP::Request;
+use URI;
+use POSIX qw(strftime mktime);
+
+my $BASE = 'https://dav.privateemail.com/caldav';
+
+my ($discover, $calendar, $title, $start, $end, $location, $desc);
+GetOptions(
+    'discover'   => \$discover,
+    'calendar=s' => \$calendar,
+    'title=s'    => \$title,
+    'start=s'    => \$start,
+    'end=s'      => \$end,
+    'location=s' => \$location,
+    'desc=s'     => \$desc,
+) or die "Bad options\n";
+
+my $user = $ENV{CALDAV_USER} or die "Set CALDAV_USER (your full email address)\n";
+my $pass = $ENV{CALDAV_PASS} or die "Set CALDAV_PASS (your application password)\n";
+
+my $ua = LWP::UserAgent->new(agent => 'perl-calendar/1.0', timeout => 30);
+
+sub dav_request {
+    my ($method, $url, $headers, $body) = @_;
+    my $req = HTTP::Request->new($method => $url, HTTP::Headers->new(%{ $headers || {} }), $body);
+    $req->authorization_basic($user, $pass);
+    return $ua->request($req);
+}
+
+sub propfind {
+    my ($url, $depth, $props) = @_;
+    my $xml = qq{<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>$props</d:prop></d:propfind>};
+    return dav_request('PROPFIND', $url,
+        { 'Depth' => $depth, 'Content-Type' => 'application/xml; charset=utf-8' }, $xml);
+}
+
+# ---------- Discovery ----------
+if ($discover) {
+    my $r = propfind($BASE, 0, '<d:current-user-principal/>');
+    die "Login/discovery failed: " . $r->status_line . "\n" unless $r->code == 207 || $r->is_success;
+
+    my ($principal) = $r->decoded_content =~ m{current-user-principal[^>]*>\s*<(?:\w+:)?href[^>]*>([^<]+)<}s;
+    die "No principal found. Raw reply:\n" . $r->decoded_content . "\n" unless $principal;
+    my $principal_url = URI->new_abs($principal, $BASE)->as_string;
+
+    $r = propfind($principal_url, 0, '<c:calendar-home-set/>');
+    my ($home) = $r->decoded_content =~ m{calendar-home-set[^>]*>\s*<(?:\w+:)?href[^>]*>([^<]+)<}s;
+    die "No calendar home found. Raw reply:\n" . $r->decoded_content . "\n" unless $home;
+    my $home_url = URI->new_abs($home, $principal_url)->as_string;
+
+    $r = propfind($home_url, 1, '<d:displayname/><d:resourcetype/>');
+    my $xml = $r->decoded_content;
+
+    print "Calendars found:\n";
+    my $found = 0;
+    while ($xml =~ m{<(?:\w+:)?response\b.*?</(?:\w+:)?response>}gs) {
+        my $block = $&;
+        next unless $block =~ m{<(?:\w+:)?calendar\s*/>};
+        my ($href) = $block =~ m{<(?:\w+:)?href[^>]*>([^<]+)<};
+        my ($name) = $block =~ m{<(?:\w+:)?displayname[^>]*>([^<]*)<};
+        printf "  %-25s %s\n", ($name || '(unnamed)'), URI->new_abs($href, $home_url)->as_string;
+        $found++;
+    }
+    print "  none found. Raw reply:\n$xml\n" unless $found;
+    print "\nUse one of these URLs with --calendar.\n" if $found;
+    exit 0;
+}
+
+# ---------- Create an appointment ----------
+die "Usage: --calendar URL --title TEXT --start 'YYYY-MM-DD HH:MM' [--end ...] (or --discover)\n"
+    unless $calendar && $title && $start;
+
+# Parse a local date/time and return epoch seconds
+sub parse_local {
+    my ($s) = @_;
+    my ($y, $mo, $d, $h, $mi) = $s =~ /^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)$/
+        or die "Bad date '$s', use 'YYYY-MM-DD HH:MM'\n";
+    return mktime(0, $mi, $h, $d, $mo - 1, $y - 1900);
+}
+
+my $t_start = parse_local($start);
+my $t_end   = $end ? parse_local($end) : $t_start + 3600;    # default: 1 hour
+die "End must be after start\n" if $t_end <= $t_start;
+
+sub utc { strftime('%Y%m%dT%H%M%SZ', gmtime shift) }
+
+sub esc {                                                     # iCalendar text escaping
+    my ($t) = @_;
+    $t =~ s/\\/\\\\/g;
+    $t =~ s/([;,])/\\$1/g;
+    $t =~ s/\r?\n/\\n/g;
+    return $t;
+}
+
+my $uid = sprintf('%d-%d-%d', time, $$, int(rand(1e6)));
+my @lines = (
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//kernergetiks//perl-calendar//EN',
+    'BEGIN:VEVENT',
+    "UID:$uid\@kernergetiks.com",
+    'DTSTAMP:' . utc(time),
+    'DTSTART:' . utc($t_start),
+    'DTEND:'   . utc($t_end),
+    'SUMMARY:' . esc($title),
+);
+push @lines, 'LOCATION:'    . esc($location) if $location;
+push @lines, 'DESCRIPTION:' . esc($desc)     if $desc;
+push @lines, 'END:VEVENT', 'END:VCALENDAR';
+my $ics = join("\r\n", @lines) . "\r\n";
+
+$calendar =~ s{/+$}{};
+my $url = "$calendar/$uid.ics";
+
+my $r = dav_request('PUT', $url,
+    { 'Content-Type' => 'text/calendar; charset=utf-8', 'If-None-Match' => '*' }, $ics);
+
+if ($r->code == 201 || $r->code == 204) {
+    print "Appointment created: $title ($start)\n";
+} else {
+    die "Failed: " . $r->status_line . "\n" . $r->decoded_content . "\n";
+}
