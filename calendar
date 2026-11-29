@@ -3,6 +3,9 @@ use strict;
 use warnings;
 use POSIX qw(strftime);
 use Time::Local qw(timegm);
+use File::Path qw(make_path);
+
+$| = 1;    # flush output immediately
 
 my ($today, $cur_mon, $cur_year) = (localtime)[3, 4, 5];
 $cur_year += 1900;
@@ -10,6 +13,11 @@ $cur_year += 1900;
 my $view = 'month';                                          # 'month' or 'day'
 my $sel  = timegm(0, 0, 12, $today, $cur_mon, $cur_year);    # selected day (noon UTC), starts on today
 
+# Notes live in ~/calendar-notes/YYYY/MM/DD/001.txt, 002.txt, ...
+# (override the location with the CALENDAR_NOTES_DIR environment variable)
+my $NOTES_DIR = $ENV{CALENDAR_NOTES_DIR} // "$ENV{HOME}/calendar-notes";
+print "\n $NOTES_DIR\n";
+# ---------- Date helpers ----------
 sub days_in_month {
     my ($m, $y) = @_;
     my @dim = (31,28,31,30,31,30,31,31,30,31,30,31);
@@ -30,6 +38,69 @@ sub shift_month {
     $sel = timegm(0, 0, 12, $d, $m, $y);
 }
 
+# ---------- Notes storage ----------
+# $m is 0-based (like gmtime), $y is the full year
+sub day_dir {
+    my ($y, $m, $d) = @_;
+    return sprintf("%s/%04d/%02d/%02d", $NOTES_DIR, $y, $m + 1, $d);
+}
+
+sub note_files {
+    my $dir = day_dir(@_);
+    return () unless -d $dir;
+    opendir(my $dh, $dir) or return ();
+    my @f = sort grep { /^\d+\.txt$/ } readdir $dh;
+    closedir $dh;
+    return map { "$dir/$_" } @f;
+}
+
+sub read_notes {
+    my @out;
+    for my $file (note_files(@_)) {
+        open(my $fh, '<', $file) or next;
+        local $/;
+        my $text = <$fh>;
+        close $fh;
+        $text =~ s/\s+$//;
+        push @out, $text;
+    }
+    return @out;
+}
+
+# Saves one note as a new numbered file; returns the path, or undef on error
+sub save_note {
+    my ($y, $m, $d, $text) = @_;
+    my $dir = day_dir($y, $m, $d);
+
+    eval { make_path($dir); 1 } or return undef;     # creates YYYY/MM/DD as needed
+
+    my $max = 0;
+    for my $f (note_files($y, $m, $d)) {
+        $max = $1 if $f =~ m{/(\d+)\.txt$} && $1 > $max;
+    }
+    my $file = sprintf("%s/%03d.txt", $dir, $max + 1);
+
+    open(my $fh, '>', $file) or return undef;
+    print $fh "$text\n";
+    close $fh or return undef;
+    return $file;
+}
+
+# ---------- Drawing ----------
+sub print_notes {
+    my @notes = read_notes(@_);
+    print "\nNotes:\n";
+    if (@notes) {
+        my $i = 1;
+        for my $n (@notes) {
+            print "  $i. $n\n";
+            $i++;
+        }
+    } else {
+        print "  (none)\n";
+    }
+}
+
 sub draw_month {
     my ($sd, $m, $y) = (gmtime $sel)[3, 4, 5];
     $y += 1900;
@@ -39,16 +110,18 @@ sub draw_month {
 
     print "\e[H\e[2J";                                        # clear screen
     printf "%s%s\n", " " x int((28 - length $title) / 2), $title;
-    print "\n          <- ->          \n";
+    print "prev. month<- ->following month\n";
     print " Su  Mo  Tu  We  Th  Fr  Sa\n";
     print "    " x $wday;
 
     for my $d (1 .. $days) {
         my $is_today = ($d == $today && $m == $cur_mon && $y == $cur_year);
         my $is_sel   = ($d == $sd);
+        my $has_note = scalar(note_files($y, $m, $d)) ? 1 : 0;
 
-        my $cell = $is_today ? sprintf("[%2d]", $d)           # today: boxed with brackets
-                             : sprintf(" %2d ", $d);
+        my $num  = sprintf("%2d", $d);
+        $num = "\e[4m$num\e[24m" if $has_note;                # days with notes are underlined
+        my $cell = ($is_today ? '[' : ' ') . $num . ($is_today ? ']' : ' ');
         $cell = "\e[7m$cell\e[0m" if $is_sel;                 # selected day: reverse video
 
         print $cell;
@@ -57,25 +130,31 @@ sub draw_month {
     print "\n" if ($wday + $days) % 7 != 0;
 
     my $sel_text = strftime("%A %d.%b.%Y", 0, 0, 12, $sd, $m, $y - 1900);
-    print " d:day-vew m:month-view  \nw: next day   q: previous\n t: today           x: quit\n";
+    print_notes($y, $m, $sd);
+    print "\nw: next day   q: previous day\nt: new note   g: today   \nd: day view   x: quit\n";
 }
 
 sub draw_day {
     my ($d, $m, $y) = (gmtime $sel)[3, 4, 5];
-    my $text = strftime("%A %d.%b.%Y", 0, 0, 12, $d, $m, $y);   # Wednesday 25.Nov.2026
+    $y += 1900;
+    my $text = strftime("%A %d.%b.%Y", 0, 0, 12, $d, $m, $y - 1900);   # Wednesday 25.Nov.2026
 
     print "\e[H\e[2J";
     print "$text\n";
-    print "\nw/-> next day   q/<- previous day   t: today   m: month view   x: quit\n";
+    print_notes($y, $m, $d);
+    print "\nw/-> next day   q/<- previous day   t: new note   g: today   m: month view   x: quit\n";
 }
 
 sub redraw {
     if ($view eq 'day') { draw_day() } else { draw_month() }
 }
 
-# Put the terminal in raw-ish mode (no echo, no line buffering)
-system("stty -echo -icanon min 1 time 0");
-END { system("stty echo icanon") if -t STDIN; }
+# ---------- Terminal handling ----------
+sub raw_mode    { system("stty -echo -icanon min 1 time 0") }
+sub normal_mode { system("stty echo icanon") }
+
+raw_mode();
+END { normal_mode() if -t STDIN; }
 $SIG{INT} = $SIG{TERM} = sub { exit 0 };
 
 # Read one byte, optionally waiting at most $timeout seconds
@@ -90,6 +169,30 @@ sub read_byte {
     return $n ? $c : undef;
 }
 
+# Ask for a line of text and save it as a note for the selected day
+sub add_note {
+    my ($d, $m, $y) = (gmtime $sel)[3, 4, 5];
+    $y += 1900;
+    my $label = strftime("%A %d.%b.%Y", 0, 0, 12, $d, $m, $y - 1900);
+
+    normal_mode();                                            # echo + line editing while typing
+    print "\n\nNew note for $label\n";
+    print "Type your text and press Enter to save (empty line cancels):\n> ";
+    my $n = sysread(STDIN, my $line, 4096);
+    raw_mode();
+
+    return unless $n;
+    $line =~ s/^\s+|\s+$//g;
+    return if $line eq '';
+
+    my $file = save_note($y, $m, $d, $line);
+    unless (defined $file) {
+        print "\nCould not save the note in $NOTES_DIR (check permissions). Press any key.\n";
+        read_byte();
+    }
+}
+
+# ---------- Main loop ----------
 redraw();
 
 while (defined(my $key = read_byte())) {
@@ -118,7 +221,11 @@ while (defined(my $key = read_byte())) {
         redraw();
     }
     elsif ($key eq 't' || $key eq 'T') {
-        $sel = timegm(0, 0, 12, $today, $cur_mon, $cur_year);
+        add_note();
+        redraw();
+    }
+    elsif ($key eq 'g' || $key eq 'G') {
+        $sel = timegm(0, 0, 12, $today, $cur_mon, $cur_year);   # go to today
         redraw();
     }
     elsif ($key eq 'd' || $key eq 'D') {
